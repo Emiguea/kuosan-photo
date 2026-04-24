@@ -11,7 +11,9 @@ from src.models.unet import UNet
 from src.models.ddpm import DDPM
 from src.utils.visualization import save_images, create_animation, plot_diffusion_process
 from src.utils.evaluation import evaluate_images, simple_evaluation
+from src.utils.ema import EMA
 from train import train as train_model
+
 
 def train(args):
     print("=" * 50)
@@ -29,6 +31,17 @@ def train(args):
     config.save_freq = args.save_freq
     config.log_freq = args.log_freq
     
+    config.noise_schedule = args.noise_schedule
+    config.cosine_s = args.cosine_s
+    
+    config.lr_warmup_epochs = args.lr_warmup_epochs
+    config.lr_min = args.lr_min
+    
+    config.use_ema = not args.no_ema
+    config.ema_decay = args.ema_decay
+    config.ema_update_every = args.ema_update_every
+    config.ema_start_step = args.ema_start_step
+    
     print(f"Dataset: {args.dataset}")
     print(f"Epochs: {args.epochs}")
     print(f"Batch size: {args.batch_size}")
@@ -36,33 +49,71 @@ def train(args):
     print(f"Timesteps: {args.timesteps}")
     print(f"Model channels: {args.model_channels}")
     print(f"Number of residual blocks: {args.num_res_blocks}")
+    print(f"Noise schedule: {args.noise_schedule}")
+    if args.noise_schedule == 'cosine':
+        print(f"Cosine schedule s: {args.cosine_s}")
+    print(f"Learning rate warmup epochs: {args.lr_warmup_epochs}")
+    print(f"Minimum learning rate: {args.lr_min}")
+    print(f"Use EMA: {not args.no_ema}")
+    if not args.no_ema:
+        print(f"EMA decay: {args.ema_decay}")
+        print(f"EMA update every: {args.ema_update_every}")
+        print(f"EMA start step: {args.ema_start_step}")
     print(f"Device: {config.device}")
     print("=" * 50)
     
     train_model(config)
+
 
 def generate(args):
     print("=" * 50)
     print("Generation Mode")
     print("=" * 50)
     
+    if not os.path.exists(args.model_path):
+        raise FileNotFoundError(f"Model file not found: {args.model_path}")
+    
+    print("Loading checkpoint...")
+    checkpoint = torch.load(args.model_path, map_location='cpu')
+    
+    saved_config = checkpoint.get('config', {})
+    noise_schedule = saved_config.get('noise_schedule', 'linear')
+    cosine_s = saved_config.get('cosine_s', 0.008)
+    use_ema_saved = saved_config.get('use_ema', False)
+    
+    print(f"Checkpoint noise schedule: {noise_schedule}")
+    print(f"Checkpoint saved with EMA: {use_ema_saved}")
+    
     config = Config(dataset=args.dataset)
     config.timesteps = args.timesteps
     config.model_channels = args.model_channels
     config.num_res_blocks = args.num_res_blocks
+    config.noise_schedule = args.noise_schedule if args.noise_schedule else noise_schedule
+    config.cosine_s = cosine_s
+    
+    print(f"Using noise schedule: {config.noise_schedule}")
     
     device = config.device
     print(f"Using device: {device}")
     
-    if not os.path.exists(args.model_path):
-        raise FileNotFoundError(f"Model file not found: {args.model_path}")
-    
-    print("Loading model...")
+    print("Initializing model...")
     unet = UNet(config).to(device)
     ddpm = DDPM(unet, config).to(device)
     
-    checkpoint = torch.load(args.model_path, map_location=device)
-    ddpm.load_state_dict(checkpoint['model_state_dict'])
+    use_ema = args.use_ema
+    if use_ema and 'ema_state_dict' not in checkpoint:
+        print("WARNING: EMA state not found in checkpoint, using regular weights instead")
+        use_ema = False
+    
+    if use_ema:
+        print("Loading EMA weights...")
+        ema = EMA(ddpm, decay=args.ema_decay if args.ema_decay else 0.9999)
+        ema.load_state_dict(checkpoint['ema_state_dict'])
+        ema.ema_model.to(device)
+    else:
+        print("Loading regular model weights...")
+        ddpm.load_state_dict(checkpoint['model_state_dict'])
+    
     ddpm.eval()
     
     print(f"Model loaded from epoch {checkpoint['epoch'] + 1} with loss {checkpoint['loss']:.4f}")
@@ -76,12 +127,23 @@ def generate(args):
     with torch.no_grad():
         if args.save_animation:
             print("Generating samples with all steps for animation...")
-            all_steps = ddpm.sample(
-                image_size=config.image_size,
-                batch_size=args.animation_samples,
-                channels=config.channels,
-                return_all_steps=True
-            )
+            
+            if use_ema:
+                print("Using EMA weights for sampling...")
+                with ema:
+                    all_steps = ddpm.sample(
+                        image_size=config.image_size,
+                        batch_size=args.animation_samples,
+                        channels=config.channels,
+                        return_all_steps=True
+                    )
+            else:
+                all_steps = ddpm.sample(
+                    image_size=config.image_size,
+                    batch_size=args.animation_samples,
+                    channels=config.channels,
+                    return_all_steps=True
+                )
             
             samples_final = all_steps[-1]
             samples_final = inverse_normalize(samples_final, config.dataset)
@@ -108,12 +170,23 @@ def generate(args):
             results['animation_paths'] = animation_paths
         
         print("Generating more samples...")
-        samples = ddpm.sample(
-            image_size=config.image_size,
-            batch_size=args.num_samples,
-            channels=config.channels,
-            return_all_steps=False
-        )
+        
+        if use_ema:
+            print("Using EMA weights for sampling...")
+            with ema:
+                samples = ddpm.sample(
+                    image_size=config.image_size,
+                    batch_size=args.num_samples,
+                    channels=config.channels,
+                    return_all_steps=False
+                )
+        else:
+            samples = ddpm.sample(
+                image_size=config.image_size,
+                batch_size=args.num_samples,
+                channels=config.channels,
+                return_all_steps=False
+            )
         
         samples = inverse_normalize(samples, config.dataset)
         if isinstance(samples, np.ndarray):
@@ -152,28 +225,56 @@ def generate(args):
     
     return results
 
+
 def visualize(args):
     print("=" * 50)
     print("Visualization Mode")
     print("=" * 50)
     
+    if not os.path.exists(args.model_path):
+        raise FileNotFoundError(f"Model file not found: {args.model_path}")
+    
+    print("Loading checkpoint...")
+    checkpoint = torch.load(args.model_path, map_location='cpu')
+    
+    saved_config = checkpoint.get('config', {})
+    noise_schedule = saved_config.get('noise_schedule', 'linear')
+    cosine_s = saved_config.get('cosine_s', 0.008)
+    use_ema_saved = saved_config.get('use_ema', False)
+    
+    print(f"Checkpoint noise schedule: {noise_schedule}")
+    print(f"Checkpoint saved with EMA: {use_ema_saved}")
+    
     config = Config(dataset=args.dataset)
     config.timesteps = args.timesteps
     config.model_channels = args.model_channels
     config.num_res_blocks = args.num_res_blocks
+    config.noise_schedule = args.noise_schedule if args.noise_schedule else noise_schedule
+    config.cosine_s = cosine_s
+    
+    print(f"Using noise schedule: {config.noise_schedule}")
     
     device = config.device
     print(f"Using device: {device}")
     
-    if not os.path.exists(args.model_path):
-        raise FileNotFoundError(f"Model file not found: {args.model_path}")
-    
-    print("Loading model...")
+    print("Initializing model...")
     unet = UNet(config).to(device)
     ddpm = DDPM(unet, config).to(device)
     
-    checkpoint = torch.load(args.model_path, map_location=device)
-    ddpm.load_state_dict(checkpoint['model_state_dict'])
+    use_ema = args.use_ema
+    if use_ema and 'ema_state_dict' not in checkpoint:
+        print("WARNING: EMA state not found in checkpoint, using regular weights instead")
+        use_ema = False
+    
+    if use_ema:
+        print("Loading EMA weights...")
+        ema = EMA(ddpm, decay=args.ema_decay if args.ema_decay else 0.9999)
+        ema.load_state_dict(checkpoint['ema_state_dict'])
+        ema.ema_model.to(device)
+    else:
+        print("Loading regular model weights...")
+        ddpm.load_state_dict(checkpoint['model_state_dict'])
+    
     ddpm.eval()
     
     print("Loading dataset...")
@@ -188,12 +289,22 @@ def visualize(args):
         t = torch.randint(0, config.timesteps, (original_images.shape[0],), device=device).long()
         noisy_images, _ = ddpm.forward_diffusion_sample(original_images, t)
         
-        reconstructed = ddpm.sample(
-            image_size=config.image_size,
-            batch_size=original_images.shape[0],
-            channels=config.channels,
-            return_all_steps=False
-        )
+        if use_ema:
+            print("Using EMA weights for sampling...")
+            with ema:
+                reconstructed = ddpm.sample(
+                    image_size=config.image_size,
+                    batch_size=original_images.shape[0],
+                    channels=config.channels,
+                    return_all_steps=False
+                )
+        else:
+            reconstructed = ddpm.sample(
+                image_size=config.image_size,
+                batch_size=original_images.shape[0],
+                channels=config.channels,
+                return_all_steps=False
+            )
         
         comparison_path = os.path.join(config.image_dir, 'diffusion_process_comparison.png')
         plot_diffusion_process(
@@ -208,6 +319,7 @@ def visualize(args):
     print("Visualization completed!")
     print(f"Comparison image saved to {comparison_path}")
     print("=" * 50)
+
 
 def main():
     parser = argparse.ArgumentParser(description='DDPM Image Generation with PyTorch')
@@ -225,6 +337,25 @@ def main():
     train_parser.add_argument('--sample_num', type=int, default=64, help='Number of samples to generate during training')
     train_parser.add_argument('--save_freq', type=int, default=5, help='Save model every N epochs')
     train_parser.add_argument('--log_freq', type=int, default=100, help='Log every N steps')
+    
+    train_parser.add_argument('--noise_schedule', type=str, default='cosine', choices=['linear', 'cosine'],
+                              help='Noise schedule type (linear or cosine)')
+    train_parser.add_argument('--cosine_s', type=float, default=0.008,
+                              help='Offset parameter for cosine schedule')
+    
+    train_parser.add_argument('--lr_warmup_epochs', type=int, default=5,
+                              help='Number of warmup epochs for learning rate')
+    train_parser.add_argument('--lr_min', type=float, default=1e-6,
+                              help='Minimum learning rate for cosine annealing')
+    
+    train_parser.add_argument('--no_ema', action='store_true',
+                              help='Disable EMA')
+    train_parser.add_argument('--ema_decay', type=float, default=0.9999,
+                              help='EMA decay rate')
+    train_parser.add_argument('--ema_update_every', type=int, default=1,
+                              help='Update EMA every N steps')
+    train_parser.add_argument('--ema_start_step', type=int, default=0,
+                              help='Start EMA after N steps')
     
     generate_parser = subparsers.add_parser('generate', help='Generate images using trained model')
     generate_parser.add_argument('--dataset', type=str, default='mnist', choices=['mnist', 'cifar10'],
@@ -248,6 +379,13 @@ def main():
     generate_parser.add_argument('--real_images_path', type=str, default=None,
                                  help='Path to real images for FID calculation')
     
+    generate_parser.add_argument('--noise_schedule', type=str, default=None, choices=['linear', 'cosine'],
+                                 help='Override noise schedule type (if not specified, use checkpoint config)')
+    generate_parser.add_argument('--use_ema', action='store_true',
+                                 help='Use EMA weights for generation')
+    generate_parser.add_argument('--ema_decay', type=float, default=None,
+                                 help='EMA decay rate (if not specified, use default)')
+    
     visualize_parser = subparsers.add_parser('visualize', help='Visualize diffusion process')
     visualize_parser.add_argument('--dataset', type=str, default='mnist', choices=['mnist', 'cifar10'],
                                   help='Dataset to use (mnist or cifar10)')
@@ -259,6 +397,13 @@ def main():
                                   help='Number of channels in model')
     visualize_parser.add_argument('--num_res_blocks', type=int, default=2,
                                   help='Number of residual blocks')
+    
+    visualize_parser.add_argument('--noise_schedule', type=str, default=None, choices=['linear', 'cosine'],
+                                  help='Override noise schedule type (if not specified, use checkpoint config)')
+    visualize_parser.add_argument('--use_ema', action='store_true',
+                                  help='Use EMA weights for visualization')
+    visualize_parser.add_argument('--ema_decay', type=float, default=None,
+                                  help='EMA decay rate (if not specified, use default)')
     
     args = parser.parse_args()
     
@@ -277,6 +422,7 @@ def main():
         generate(args)
     elif args.mode == 'visualize':
         visualize(args)
+
 
 if __name__ == '__main__':
     main()

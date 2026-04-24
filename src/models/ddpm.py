@@ -15,7 +15,11 @@ class DDPM(nn.Module):
         self.beta_start = config.beta_start
         self.beta_end = config.beta_end
         
-        self.betas = self._cosine_beta_schedule() if False else self._linear_beta_schedule()
+        if hasattr(config, 'noise_schedule') and config.noise_schedule == 'cosine':
+            self.betas = self._cosine_beta_schedule(config.cosine_s if hasattr(config, 'cosine_s') else 0.008)
+        else:
+            self.betas = self._linear_beta_schedule()
+        
         self.alphas = 1.0 - self.betas
         self.alphas_cumprod = torch.cumprod(self.alphas, dim=0)
         self.alphas_cumprod_prev = F.pad(self.alphas_cumprod[:-1], (1, 0), value=1.0)

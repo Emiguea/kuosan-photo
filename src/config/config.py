@@ -19,10 +19,21 @@ class Config:
         self.beta_start = 1e-4
         self.beta_end = 0.02
         
+        self.noise_schedule = 'cosine'
+        self.cosine_s = 0.008
+        
         self.batch_size = 128
         self.epochs = 50
         self.lr = 2e-4
         self.weight_decay = 0.0
+        
+        self.lr_warmup_epochs = 5
+        self.lr_min = 1e-6
+        
+        self.use_ema = True
+        self.ema_decay = 0.9999
+        self.ema_update_every = 1
+        self.ema_start_step = 0
         
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         
