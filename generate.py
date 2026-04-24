@@ -1,5 +1,6 @@
 import os
 import torch
+import numpy as np
 import argparse
 
 from src.config.config import Config
@@ -37,9 +38,11 @@ def generate_samples(config, model_path, num_samples=64, save_animation=True, an
             )
             
             samples_final = all_steps[-1]
-            samples_final = torch.tensor(samples_final, device=device)
             samples_final = inverse_normalize(samples_final, config.dataset)
-            samples_final = samples_final.clamp(0, 1)
+            if isinstance(samples_final, np.ndarray):
+                samples_final = np.clip(samples_final, 0, 1)
+            else:
+                samples_final = samples_final.clamp(0, 1).cpu().numpy()
             
             save_images(
                 samples_final,
@@ -65,7 +68,10 @@ def generate_samples(config, model_path, num_samples=64, save_animation=True, an
         )
         
         samples = inverse_normalize(samples, config.dataset)
-        samples = samples.clamp(0, 1)
+        if isinstance(samples, np.ndarray):
+            samples = np.clip(samples, 0, 1)
+        else:
+            samples = samples.clamp(0, 1).cpu().numpy()
         
         save_images(
             samples,

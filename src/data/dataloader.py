@@ -1,4 +1,5 @@
 import torch
+import numpy as np
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 from torchvision.transforms import Compose, ToTensor, Normalize, Lambda
@@ -48,6 +49,10 @@ def get_dataloader(config, train=True):
     return dataloader
 
 def inverse_normalize(tensor, dataset='mnist'):
+    is_numpy = isinstance(tensor, np.ndarray)
+    if is_numpy:
+        tensor = torch.tensor(tensor)
+    
     if dataset == 'mnist':
         mean = torch.tensor([0.5])
         std = torch.tensor([0.5])
@@ -60,4 +65,9 @@ def inverse_normalize(tensor, dataset='mnist'):
     mean = mean.view(-1, 1, 1).to(tensor.device)
     std = std.view(-1, 1, 1).to(tensor.device)
     
-    return tensor * std + mean
+    result = tensor * std + mean
+    
+    if is_numpy:
+        result = result.cpu().numpy()
+    
+    return result

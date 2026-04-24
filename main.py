@@ -1,5 +1,6 @@
 import os
 import torch
+import numpy as np
 import argparse
 import json
 from datetime import datetime
@@ -83,9 +84,11 @@ def generate(args):
             )
             
             samples_final = all_steps[-1]
-            samples_final = torch.tensor(samples_final, device=device)
             samples_final = inverse_normalize(samples_final, config.dataset)
-            samples_final = samples_final.clamp(0, 1)
+            if isinstance(samples_final, np.ndarray):
+                samples_final = np.clip(samples_final, 0, 1)
+            else:
+                samples_final = samples_final.clamp(0, 1).cpu().numpy()
             
             animation_image_path = os.path.join(config.image_dir, 'generated_samples_animation.png')
             save_images(samples_final, animation_image_path, dataset=config.dataset)
@@ -113,12 +116,15 @@ def generate(args):
         )
         
         samples = inverse_normalize(samples, config.dataset)
-        samples = samples.clamp(0, 1)
+        if isinstance(samples, np.ndarray):
+            samples = np.clip(samples, 0, 1)
+        else:
+            samples = samples.clamp(0, 1).cpu().numpy()
         
         samples_image_path = os.path.join(config.image_dir, 'generated_samples.png')
         save_images(samples, samples_image_path, dataset=config.dataset)
         results['samples_image'] = samples_image_path
-        results['generated_samples'] = samples.cpu().numpy()
+        results['generated_samples'] = samples
     
     if args.evaluate:
         print("Evaluating generated images...")
