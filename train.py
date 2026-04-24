@@ -1,4 +1,5 @@
 import os
+import glob
 import torch
 import torch.optim as optim
 from tqdm import tqdm
@@ -11,6 +12,84 @@ from src.models.unet import UNet
 from src.models.ddpm import DDPM
 from src.utils.ema import EMA
 from src.utils.scheduler import get_warmup_cosine_scheduler
+
+
+def _save_light_checkpoint(model, ema, epoch, loss, global_step, config, filepath):
+    save_dict = {
+        'epoch': epoch,
+        'model_state_dict': model.state_dict(),
+        'loss': loss,
+        'global_step': global_step,
+        'is_light_checkpoint': True,
+        'config': {
+            'noise_schedule': getattr(config, 'noise_schedule', 'linear'),
+            'cosine_s': getattr(config, 'cosine_s', 0.008),
+            'use_ema': getattr(config, 'use_ema', False),
+            'ema_decay': getattr(config, 'ema_decay', 0.9999),
+        }
+    }
+    
+    if ema is not None:
+        save_dict['ema_state_dict'] = ema.state_dict()
+    
+    torch.save(save_dict, filepath)
+    file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
+    print(f"Saved light checkpoint: {filepath} ({file_size_mb:.2f} MB)")
+
+
+def _save_full_checkpoint(model, ema, optimizer, scheduler, epoch, loss, global_step, config, filepath):
+    save_dict = {
+        'epoch': epoch,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'scheduler_state_dict': scheduler.state_dict(),
+        'loss': loss,
+        'global_step': global_step,
+        'is_light_checkpoint': False,
+        'config': {
+            'noise_schedule': getattr(config, 'noise_schedule', 'linear'),
+            'cosine_s': getattr(config, 'cosine_s', 0.008),
+            'use_ema': getattr(config, 'use_ema', False),
+            'ema_decay': getattr(config, 'ema_decay', 0.9999),
+        }
+    }
+    
+    if ema is not None:
+        save_dict['ema_state_dict'] = ema.state_dict()
+    
+    torch.save(save_dict, filepath)
+    file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
+    print(f"Saved full checkpoint: {filepath} ({file_size_mb:.2f} MB)")
+
+
+def _cleanup_old_checkpoints(model_dir, keep_last_n, current_epoch, save_freq):
+    if keep_last_n <= 0:
+        return
+    
+    pattern = os.path.join(model_dir, 'checkpoint_epoch_*.pt')
+    checkpoints = glob.glob(pattern)
+    
+    checkpoint_epochs = []
+    for cp in checkpoints:
+        try:
+            filename = os.path.basename(cp)
+            epoch_str = filename.replace('checkpoint_epoch_', '').replace('.pt', '')
+            epoch = int(epoch_str)
+            checkpoint_epochs.append((epoch, cp))
+        except ValueError:
+            continue
+    
+    checkpoint_epochs.sort(key=lambda x: x[0], reverse=True)
+    
+    checkpoints_to_remove = checkpoint_epochs[keep_last_n:]
+    
+    for epoch, filepath in checkpoints_to_remove:
+        try:
+            file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
+            os.remove(filepath)
+            print(f"Removed old checkpoint: {filepath} (freed {file_size_mb:.2f} MB)")
+        except OSError as e:
+            print(f"Warning: Could not remove {filepath}: {e}")
 
 
 def train(config):
@@ -54,9 +133,17 @@ def train(config):
     os.makedirs(config.log_dir, exist_ok=True)
     
     noise_schedule_type = getattr(config, 'noise_schedule', 'linear')
+    save_full_checkpoint = getattr(config, 'save_full_checkpoint', False)
+    save_full_freq = getattr(config, 'save_full_freq', 20)
+    keep_last_n_checkpoints = getattr(config, 'keep_last_n_checkpoints', 5)
+    
     print(f"Noise schedule: {noise_schedule_type}")
     print(f"Learning rate warmup epochs: {config.lr_warmup_epochs}")
     print(f"Total epochs: {config.epochs}")
+    print(f"Save full checkpoint: {save_full_checkpoint}")
+    if save_full_checkpoint:
+        print(f"Save full checkpoint frequency: every {save_full_freq} epochs")
+    print(f"Keep last {keep_last_n_checkpoints} checkpoints")
     print("Starting training...")
     
     for epoch in range(start_epoch, config.epochs):
@@ -99,40 +186,30 @@ def train(config):
         
         if avg_loss < best_loss:
             best_loss = avg_loss
-            save_dict = {
-                'epoch': epoch,
-                'model_state_dict': ddpm.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'scheduler_state_dict': scheduler.state_dict(),
-                'loss': avg_loss,
-                'global_step': global_step,
-                'config': {
-                    'noise_schedule': getattr(config, 'noise_schedule', 'linear'),
-                    'cosine_s': getattr(config, 'cosine_s', 0.008),
-                    'use_ema': getattr(config, 'use_ema', False),
-                    'ema_decay': getattr(config, 'ema_decay', 0.9999),
-                }
-            }
-            if ema is not None:
-                save_dict['ema_state_dict'] = ema.state_dict()
-            
-            torch.save(save_dict, os.path.join(config.model_dir, 'best_model.pt'))
+            best_model_path = os.path.join(config.model_dir, 'best_model.pt')
+            _save_full_checkpoint(
+                ddpm, ema, optimizer, scheduler, epoch, avg_loss, global_step, config, best_model_path
+            )
             print(f"Saved best model with loss: {avg_loss:.4f}")
         
         if (epoch + 1) % config.save_freq == 0:
-            save_dict = {
-                'epoch': epoch,
-                'model_state_dict': ddpm.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'scheduler_state_dict': scheduler.state_dict(),
-                'loss': avg_loss,
-                'global_step': global_step,
-            }
-            if ema is not None:
-                save_dict['ema_state_dict'] = ema.state_dict()
+            current_epoch = epoch + 1
+            checkpoint_path = os.path.join(config.model_dir, f'checkpoint_epoch_{current_epoch}.pt')
             
-            torch.save(save_dict, os.path.join(config.model_dir, f'checkpoint_epoch_{epoch+1}.pt'))
-            print(f"Saved checkpoint at epoch {epoch+1}")
+            is_full_save = save_full_checkpoint and (current_epoch % save_full_freq == 0)
+            
+            if is_full_save:
+                _save_full_checkpoint(
+                    ddpm, ema, optimizer, scheduler, epoch, avg_loss, global_step, config, checkpoint_path
+                )
+            else:
+                _save_light_checkpoint(
+                    ddpm, ema, epoch, avg_loss, global_step, config, checkpoint_path
+                )
+            
+            _cleanup_old_checkpoints(
+                config.model_dir, keep_last_n_checkpoints, current_epoch, config.save_freq
+            )
             
             ddpm.eval()
             with torch.no_grad():
@@ -178,19 +255,12 @@ def train(config):
                 print(f"Saved samples to {config.image_dir}/samples_epoch_{epoch+1}.png")
     
     print("Training completed!")
-    save_dict = {
-        'epoch': config.epochs - 1,
-        'model_state_dict': ddpm.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
-        'scheduler_state_dict': scheduler.state_dict(),
-        'loss': avg_loss,
-        'global_step': global_step,
-    }
-    if ema is not None:
-        save_dict['ema_state_dict'] = ema.state_dict()
-    
-    torch.save(save_dict, os.path.join(config.model_dir, 'final_model.pt'))
+    final_model_path = os.path.join(config.model_dir, 'final_model.pt')
+    _save_full_checkpoint(
+        ddpm, ema, optimizer, scheduler, config.epochs - 1, avg_loss, global_step, config, final_model_path
+    )
     print("Saved final model.")
+
 
 if __name__ == '__main__':
     import argparse
@@ -222,6 +292,13 @@ if __name__ == '__main__':
     parser.add_argument('--ema_start_step', type=int, default=0,
                         help='Start EMA after N steps')
     
+    parser.add_argument('--save_full_checkpoint', action='store_true',
+                        help='Save full checkpoints (including optimizer and scheduler states)')
+    parser.add_argument('--save_full_freq', type=int, default=20,
+                        help='Save full checkpoint every N epochs (only if --save_full_checkpoint is set)')
+    parser.add_argument('--keep_last_n_checkpoints', type=int, default=5,
+                        help='Keep only last N checkpoints (0 to keep all)')
+    
     args = parser.parse_args()
     
     config = Config(dataset=args.dataset)
@@ -240,5 +317,9 @@ if __name__ == '__main__':
     config.ema_decay = args.ema_decay
     config.ema_update_every = args.ema_update_every
     config.ema_start_step = args.ema_start_step
+    
+    config.save_full_checkpoint = args.save_full_checkpoint
+    config.save_full_freq = args.save_full_freq
+    config.keep_last_n_checkpoints = args.keep_last_n_checkpoints
     
     train(config)

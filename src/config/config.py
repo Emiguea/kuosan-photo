@@ -47,6 +47,10 @@ class Config:
         self.save_freq = 5
         self.log_freq = 100
         
+        self.save_full_checkpoint = False
+        self.save_full_freq = 20
+        self.keep_last_n_checkpoints = 5
+        
         self.output_dir = 'outputs'
         self.image_dir = f'{self.output_dir}/images'
         self.animation_dir = f'{self.output_dir}/animations'
