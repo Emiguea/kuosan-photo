@@ -37,11 +37,17 @@ class Config:
         
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         
+        self.model_type = 'unetpp'
         self.model_channels = 128
         self.channel_mults = (1, 2, 2, 2)
         self.num_res_blocks = 2
         self.attention_resolutions = (16,)
         self.dropout = 0.1
+        self.use_deep_supervision = False
+        
+        self.diffusion_type = 'ddim'
+        self.ddim_timesteps = 50
+        self.ddim_eta = 0.0
         
         self.sample_num = 64
         self.save_freq = 5

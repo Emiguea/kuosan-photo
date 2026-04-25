@@ -44,7 +44,7 @@ class DDPM(nn.Module):
     def _extract(self, a, t, x_shape):
         batch_size = t.shape[0]
         out = a.gather(-1, t)
-        return out.reshape(batch_size, *((1,) * (len(x_shape) - 1)).to(t.device)
+        return out.reshape(batch_size, *((1,) * (len(x_shape) - 1))).to(t.device)
     
     def forward_diffusion_sample(self, x_0, t, noise=None):
         if noise is None:

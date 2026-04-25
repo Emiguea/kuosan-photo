@@ -143,6 +143,11 @@ class UNet(nn.Module):
             nn.Conv2d(ch, self.channels, 3, padding=1)
         )
     
+    def _interpolate_like(self, x, target):
+        if x.shape[2:] == target.shape[2:]:
+            return x
+        return F.interpolate(x, size=target.shape[2:], mode='nearest')
+    
     def forward(self, x, time):
         t = self.time_mlp(time)
         
@@ -169,7 +174,9 @@ class UNet(nn.Module):
             for layer in layers:
                 if isinstance(layer, Block):
                     if len(h) > 0:
-                        x = torch.cat((x, h.pop()), dim=1)
+                        skip = h.pop()
+                        x = self._interpolate_like(x, skip)
+                        x = torch.cat((x, skip), dim=1)
                     x = layer(x, t)
                 elif isinstance(layer, Attention):
                     x = layer(x)

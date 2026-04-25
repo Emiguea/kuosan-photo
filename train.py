@@ -9,9 +9,27 @@ import numpy as np
 from src.config.config import Config
 from src.data.dataloader import get_dataloader, inverse_normalize
 from src.models.unet import UNet
+from src.models.unetpp import UNetPlusPlus
 from src.models.ddpm import DDPM
+from src.models.ddim import DDIM
 from src.utils.ema import EMA
 from src.utils.scheduler import get_warmup_cosine_scheduler
+
+
+def get_model(config):
+    model_type = getattr(config, 'model_type', 'unet').lower()
+    if model_type == 'unetpp':
+        return UNetPlusPlus(config)
+    else:
+        return UNet(config)
+
+
+def get_diffusion(model, config):
+    diffusion_type = getattr(config, 'diffusion_type', 'ddpm').lower()
+    if diffusion_type == 'ddim':
+        return DDIM(model, config)
+    else:
+        return DDPM(model, config)
 
 
 def _save_light_checkpoint(model, ema, epoch, loss, global_step, config, filepath):
@@ -26,6 +44,11 @@ def _save_light_checkpoint(model, ema, epoch, loss, global_step, config, filepat
             'cosine_s': getattr(config, 'cosine_s', 0.008),
             'use_ema': getattr(config, 'use_ema', False),
             'ema_decay': getattr(config, 'ema_decay', 0.9999),
+            'model_type': getattr(config, 'model_type', 'unetpp'),
+            'diffusion_type': getattr(config, 'diffusion_type', 'ddim'),
+            'use_deep_supervision': getattr(config, 'use_deep_supervision', False),
+            'ddim_timesteps': getattr(config, 'ddim_timesteps', 50),
+            'ddim_eta': getattr(config, 'ddim_eta', 0.0),
         }
     }
     
@@ -51,6 +74,11 @@ def _save_full_checkpoint(model, ema, optimizer, scheduler, epoch, loss, global_
             'cosine_s': getattr(config, 'cosine_s', 0.008),
             'use_ema': getattr(config, 'use_ema', False),
             'ema_decay': getattr(config, 'ema_decay', 0.9999),
+            'model_type': getattr(config, 'model_type', 'unetpp'),
+            'diffusion_type': getattr(config, 'diffusion_type', 'ddim'),
+            'use_deep_supervision': getattr(config, 'use_deep_supervision', False),
+            'ddim_timesteps': getattr(config, 'ddim_timesteps', 50),
+            'ddim_eta': getattr(config, 'ddim_eta', 0.0),
         }
     }
     
@@ -101,8 +129,13 @@ def train(config):
     print(f"Dataset loaded. Number of batches: {len(dataloader)}")
     
     print("Initializing model...")
-    unet = UNet(config).to(device)
-    ddpm = DDPM(unet, config).to(device)
+    model_type = getattr(config, 'model_type', 'unetpp')
+    diffusion_type = getattr(config, 'diffusion_type', 'ddim')
+    print(f"Model type: {model_type}")
+    print(f"Diffusion type: {diffusion_type}")
+    
+    unet = get_model(config).to(device)
+    ddpm = get_diffusion(unet, config).to(device)
     
     optimizer = optim.Adam(ddpm.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     
@@ -215,20 +248,46 @@ def train(config):
             with torch.no_grad():
                 print("Generating samples...")
                 
+                diffusion_type = getattr(config, 'diffusion_type', 'ddim')
+                
                 if ema is not None:
                     print("Using EMA weights for sampling...")
                     with ema:
+                        if diffusion_type == 'ddim':
+                            ddim_timesteps = getattr(config, 'ddim_timesteps', 50)
+                            ddim_eta = getattr(config, 'ddim_eta', 0.0)
+                            print(f"Using DDIM sampling with {ddim_timesteps} steps, eta={ddim_eta}")
+                            samples = ddpm.sample(
+                                image_size=config.image_size,
+                                batch_size=config.sample_num,
+                                channels=config.channels,
+                                ddim_timesteps=ddim_timesteps,
+                                eta=ddim_eta
+                            )
+                        else:
+                            samples = ddpm.sample(
+                                image_size=config.image_size,
+                                batch_size=config.sample_num,
+                                channels=config.channels
+                            )
+                else:
+                    if diffusion_type == 'ddim':
+                        ddim_timesteps = getattr(config, 'ddim_timesteps', 50)
+                        ddim_eta = getattr(config, 'ddim_eta', 0.0)
+                        print(f"Using DDIM sampling with {ddim_timesteps} steps, eta={ddim_eta}")
+                        samples = ddpm.sample(
+                            image_size=config.image_size,
+                            batch_size=config.sample_num,
+                            channels=config.channels,
+                            ddim_timesteps=ddim_timesteps,
+                            eta=ddim_eta
+                        )
+                    else:
                         samples = ddpm.sample(
                             image_size=config.image_size,
                             batch_size=config.sample_num,
                             channels=config.channels
                         )
-                else:
-                    samples = ddpm.sample(
-                        image_size=config.image_size,
-                        batch_size=config.sample_num,
-                        channels=config.channels
-                    )
                 
                 samples = inverse_normalize(samples, config.dataset)
                 if isinstance(samples, np.ndarray):
@@ -299,6 +358,18 @@ if __name__ == '__main__':
     parser.add_argument('--keep_last_n_checkpoints', type=int, default=5,
                         help='Keep only last N checkpoints (0 to keep all)')
     
+    parser.add_argument('--model_type', type=str, default='unetpp', choices=['unet', 'unetpp'],
+                        help='Model type (unet or unetpp)')
+    parser.add_argument('--use_deep_supervision', action='store_true',
+                        help='Use deep supervision for UNet++')
+    
+    parser.add_argument('--diffusion_type', type=str, default='ddim', choices=['ddpm', 'ddim'],
+                        help='Diffusion type (ddpm or ddim)')
+    parser.add_argument('--ddim_timesteps', type=int, default=50,
+                        help='Number of DDIM sampling steps (only if diffusion_type is ddim)')
+    parser.add_argument('--ddim_eta', type=float, default=0.0,
+                        help='DDIM eta parameter (0.0 for deterministic, 1.0 for DDPM-like)')
+    
     args = parser.parse_args()
     
     config = Config(dataset=args.dataset)
@@ -321,5 +392,12 @@ if __name__ == '__main__':
     config.save_full_checkpoint = args.save_full_checkpoint
     config.save_full_freq = args.save_full_freq
     config.keep_last_n_checkpoints = args.keep_last_n_checkpoints
+    
+    config.model_type = args.model_type
+    config.use_deep_supervision = args.use_deep_supervision
+    
+    config.diffusion_type = args.diffusion_type
+    config.ddim_timesteps = args.ddim_timesteps
+    config.ddim_eta = args.ddim_eta
     
     train(config)
