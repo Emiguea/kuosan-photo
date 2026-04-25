@@ -17,6 +17,118 @@ from src.utils.ema import EMA
 from train import train as train_model, get_model, get_diffusion
 
 
+def _load_model_from_checkpoint(args, mode='generate'):
+    if not os.path.exists(args.model_path):
+        raise FileNotFoundError(f"Model file not found: {args.model_path}")
+    
+    print("Loading checkpoint...")
+    checkpoint = torch.load(args.model_path, map_location='cpu')
+    
+    saved_config = checkpoint.get('config', {})
+    noise_schedule = saved_config.get('noise_schedule', 'linear')
+    cosine_s = saved_config.get('cosine_s', 0.008)
+    use_ema_saved = saved_config.get('use_ema', False)
+    model_type = saved_config.get('model_type', 'unetpp')
+    diffusion_type = saved_config.get('diffusion_type', 'ddim')
+    use_deep_supervision = saved_config.get('use_deep_supervision', False)
+    
+    if hasattr(args, 'model_type') and args.model_type:
+        model_type = args.model_type
+    if hasattr(args, 'diffusion_type') and args.diffusion_type:
+        diffusion_type = args.diffusion_type
+    
+    print(f"Checkpoint model type: {saved_config.get('model_type', 'unknown')}")
+    print(f"Checkpoint diffusion type: {saved_config.get('diffusion_type', 'unknown')}")
+    print(f"Checkpoint noise schedule: {noise_schedule}")
+    print(f"Checkpoint saved with EMA: {use_ema_saved}")
+    print(f"Using model type: {model_type}")
+    print(f"Using diffusion type: {diffusion_type}")
+    
+    config = Config(dataset=args.dataset)
+    config.timesteps = args.timesteps
+    config.model_channels = args.model_channels
+    config.num_res_blocks = args.num_res_blocks
+    config.noise_schedule = args.noise_schedule if args.noise_schedule else noise_schedule
+    config.cosine_s = cosine_s
+    config.model_type = model_type
+    config.diffusion_type = diffusion_type
+    config.use_deep_supervision = use_deep_supervision
+    
+    if hasattr(args, 'ddim_timesteps') and args.ddim_timesteps:
+        config.ddim_timesteps = args.ddim_timesteps
+    else:
+        config.ddim_timesteps = saved_config.get('ddim_timesteps', 50)
+    
+    if hasattr(args, 'ddim_eta') and args.ddim_eta is not None:
+        config.ddim_eta = args.ddim_eta
+    else:
+        config.ddim_eta = saved_config.get('ddim_eta', 0.0)
+    
+    print(f"Using noise schedule: {config.noise_schedule}")
+    if diffusion_type == 'ddim':
+        print(f"DDIM timesteps: {config.ddim_timesteps}")
+        print(f"DDIM eta: {config.ddim_eta} (0.0 = deterministic)")
+    
+    device = config.device
+    print(f"Using device: {device}")
+    
+    print("Initializing model...")
+    unet = get_model(config).to(device)
+    diffusion = get_diffusion(unet, config).to(device)
+    
+    use_ema = getattr(args, 'use_ema', False)
+    if use_ema and 'ema_state_dict' not in checkpoint:
+        print("WARNING: EMA state not found in checkpoint, using regular weights instead")
+        use_ema = False
+    
+    ema = None
+    if use_ema:
+        print("Loading EMA weights...")
+        ema_decay = getattr(args, 'ema_decay', None)
+        ema = EMA(diffusion, decay=ema_decay if ema_decay else 0.9999)
+        ema.load_state_dict(checkpoint['ema_state_dict'])
+        ema.ema_model.to(device)
+    else:
+        print("Loading regular model weights...")
+        diffusion.load_state_dict(checkpoint['model_state_dict'])
+    
+    diffusion.eval()
+    
+    print(f"Model loaded from epoch {checkpoint['epoch'] + 1} with loss {checkpoint['loss']:.4f}")
+    
+    return {
+        'config': config,
+        'device': device,
+        'diffusion': diffusion,
+        'ema': ema,
+        'use_ema': use_ema,
+        'model_type': model_type,
+        'diffusion_type': diffusion_type,
+        'checkpoint': checkpoint
+    }
+
+
+def create_sample_fn(diffusion, diffusion_type, config):
+    def sample_fn(batch_size, return_all_steps=False):
+        if diffusion_type == 'ddim':
+            return diffusion.sample(
+                image_size=config.image_size,
+                batch_size=batch_size,
+                channels=config.channels,
+                ddim_timesteps=config.ddim_timesteps,
+                eta=config.ddim_eta,
+                return_all_steps=return_all_steps
+            )
+        else:
+            return diffusion.sample(
+                image_size=config.image_size,
+                batch_size=batch_size,
+                channels=config.channels,
+                return_all_steps=return_all_steps
+            )
+    return sample_fn
+
+
 def train(args):
     print("=" * 50)
     print("Training Mode")
@@ -86,104 +198,20 @@ def generate(args):
     print("Generation Mode")
     print("=" * 50)
     
-    if not os.path.exists(args.model_path):
-        raise FileNotFoundError(f"Model file not found: {args.model_path}")
-    
-    print("Loading checkpoint...")
-    checkpoint = torch.load(args.model_path, map_location='cpu')
-    
-    saved_config = checkpoint.get('config', {})
-    noise_schedule = saved_config.get('noise_schedule', 'linear')
-    cosine_s = saved_config.get('cosine_s', 0.008)
-    use_ema_saved = saved_config.get('use_ema', False)
-    model_type = saved_config.get('model_type', 'unetpp')
-    diffusion_type = saved_config.get('diffusion_type', 'ddim')
-    use_deep_supervision = saved_config.get('use_deep_supervision', False)
-    
-    if args.model_type:
-        model_type = args.model_type
-    if args.diffusion_type:
-        diffusion_type = args.diffusion_type
-    
-    print(f"Checkpoint model type: {saved_config.get('model_type', 'unknown')}")
-    print(f"Checkpoint diffusion type: {saved_config.get('diffusion_type', 'unknown')}")
-    print(f"Checkpoint noise schedule: {noise_schedule}")
-    print(f"Checkpoint saved with EMA: {use_ema_saved}")
-    print(f"Using model type: {model_type}")
-    print(f"Using diffusion type: {diffusion_type}")
-    
-    config = Config(dataset=args.dataset)
-    config.timesteps = args.timesteps
-    config.model_channels = args.model_channels
-    config.num_res_blocks = args.num_res_blocks
-    config.noise_schedule = args.noise_schedule if args.noise_schedule else noise_schedule
-    config.cosine_s = cosine_s
-    config.model_type = model_type
-    config.diffusion_type = diffusion_type
-    config.use_deep_supervision = use_deep_supervision
-    
-    if args.ddim_timesteps:
-        config.ddim_timesteps = args.ddim_timesteps
-    else:
-        config.ddim_timesteps = saved_config.get('ddim_timesteps', 50)
-    
-    if args.ddim_eta is not None:
-        config.ddim_eta = args.ddim_eta
-    else:
-        config.ddim_eta = saved_config.get('ddim_eta', 0.0)
-    
-    print(f"Using noise schedule: {config.noise_schedule}")
-    if diffusion_type == 'ddim':
-        print(f"DDIM timesteps: {config.ddim_timesteps}")
-        print(f"DDIM eta: {config.ddim_eta} (0.0 = deterministic)")
-    
-    device = config.device
-    print(f"Using device: {device}")
-    
-    print("Initializing model...")
-    unet = get_model(config).to(device)
-    diffusion = get_diffusion(unet, config).to(device)
-    
-    use_ema = args.use_ema
-    if use_ema and 'ema_state_dict' not in checkpoint:
-        print("WARNING: EMA state not found in checkpoint, using regular weights instead")
-        use_ema = False
-    
-    if use_ema:
-        print("Loading EMA weights...")
-        ema = EMA(diffusion, decay=args.ema_decay if args.ema_decay else 0.9999)
-        ema.load_state_dict(checkpoint['ema_state_dict'])
-        ema.ema_model.to(device)
-    else:
-        print("Loading regular model weights...")
-        diffusion.load_state_dict(checkpoint['model_state_dict'])
-    
-    diffusion.eval()
-    
-    print(f"Model loaded from epoch {checkpoint['epoch'] + 1} with loss {checkpoint['loss']:.4f}")
+    loaded = _load_model_from_checkpoint(args, mode='generate')
+    config = loaded['config']
+    device = loaded['device']
+    diffusion = loaded['diffusion']
+    ema = loaded['ema']
+    use_ema = loaded['use_ema']
+    diffusion_type = loaded['diffusion_type']
     
     os.makedirs(config.image_dir, exist_ok=True)
     os.makedirs(config.animation_dir, exist_ok=True)
     
     results = {}
     
-    def sample_fn(batch_size, return_all_steps=False):
-        if diffusion_type == 'ddim':
-            return diffusion.sample(
-                image_size=config.image_size,
-                batch_size=batch_size,
-                channels=config.channels,
-                ddim_timesteps=config.ddim_timesteps,
-                eta=config.ddim_eta,
-                return_all_steps=return_all_steps
-            )
-        else:
-            return diffusion.sample(
-                image_size=config.image_size,
-                batch_size=batch_size,
-                channels=config.channels,
-                return_all_steps=return_all_steps
-            )
+    sample_fn = create_sample_fn(diffusion, diffusion_type, config)
     
     print(f"Generating {args.num_samples} samples...")
     with torch.no_grad():
@@ -273,79 +301,13 @@ def visualize(args):
     print("Visualization Mode")
     print("=" * 50)
     
-    if not os.path.exists(args.model_path):
-        raise FileNotFoundError(f"Model file not found: {args.model_path}")
-    
-    print("Loading checkpoint...")
-    checkpoint = torch.load(args.model_path, map_location='cpu')
-    
-    saved_config = checkpoint.get('config', {})
-    noise_schedule = saved_config.get('noise_schedule', 'linear')
-    cosine_s = saved_config.get('cosine_s', 0.008)
-    use_ema_saved = saved_config.get('use_ema', False)
-    model_type = saved_config.get('model_type', 'unetpp')
-    diffusion_type = saved_config.get('diffusion_type', 'ddim')
-    use_deep_supervision = saved_config.get('use_deep_supervision', False)
-    
-    if args.model_type:
-        model_type = args.model_type
-    if args.diffusion_type:
-        diffusion_type = args.diffusion_type
-    
-    print(f"Checkpoint model type: {saved_config.get('model_type', 'unknown')}")
-    print(f"Checkpoint diffusion type: {saved_config.get('diffusion_type', 'unknown')}")
-    print(f"Checkpoint noise schedule: {noise_schedule}")
-    print(f"Checkpoint saved with EMA: {use_ema_saved}")
-    print(f"Using model type: {model_type}")
-    print(f"Using diffusion type: {diffusion_type}")
-    
-    config = Config(dataset=args.dataset)
-    config.timesteps = args.timesteps
-    config.model_channels = args.model_channels
-    config.num_res_blocks = args.num_res_blocks
-    config.noise_schedule = args.noise_schedule if args.noise_schedule else noise_schedule
-    config.cosine_s = cosine_s
-    config.model_type = model_type
-    config.diffusion_type = diffusion_type
-    config.use_deep_supervision = use_deep_supervision
-    
-    if args.ddim_timesteps:
-        config.ddim_timesteps = args.ddim_timesteps
-    else:
-        config.ddim_timesteps = saved_config.get('ddim_timesteps', 50)
-    
-    if args.ddim_eta is not None:
-        config.ddim_eta = args.ddim_eta
-    else:
-        config.ddim_eta = saved_config.get('ddim_eta', 0.0)
-    
-    print(f"Using noise schedule: {config.noise_schedule}")
-    if diffusion_type == 'ddim':
-        print(f"DDIM timesteps: {config.ddim_timesteps}")
-        print(f"DDIM eta: {config.ddim_eta} (0.0 = deterministic)")
-    
-    device = config.device
-    print(f"Using device: {device}")
-    
-    print("Initializing model...")
-    unet = get_model(config).to(device)
-    diffusion = get_diffusion(unet, config).to(device)
-    
-    use_ema = args.use_ema
-    if use_ema and 'ema_state_dict' not in checkpoint:
-        print("WARNING: EMA state not found in checkpoint, using regular weights instead")
-        use_ema = False
-    
-    if use_ema:
-        print("Loading EMA weights...")
-        ema = EMA(diffusion, decay=args.ema_decay if args.ema_decay else 0.9999)
-        ema.load_state_dict(checkpoint['ema_state_dict'])
-        ema.ema_model.to(device)
-    else:
-        print("Loading regular model weights...")
-        diffusion.load_state_dict(checkpoint['model_state_dict'])
-    
-    diffusion.eval()
+    loaded = _load_model_from_checkpoint(args, mode='visualize')
+    config = loaded['config']
+    device = loaded['device']
+    diffusion = loaded['diffusion']
+    ema = loaded['ema']
+    use_ema = loaded['use_ema']
+    diffusion_type = loaded['diffusion_type']
     
     print("Loading dataset...")
     dataloader = get_dataloader(config, train=False)
@@ -355,23 +317,7 @@ def visualize(args):
     print("Visualizing diffusion process...")
     os.makedirs(config.image_dir, exist_ok=True)
     
-    def sample_fn(batch_size):
-        if diffusion_type == 'ddim':
-            return diffusion.sample(
-                image_size=config.image_size,
-                batch_size=batch_size,
-                channels=config.channels,
-                ddim_timesteps=config.ddim_timesteps,
-                eta=config.ddim_eta,
-                return_all_steps=False
-            )
-        else:
-            return diffusion.sample(
-                image_size=config.image_size,
-                batch_size=batch_size,
-                channels=config.channels,
-                return_all_steps=False
-            )
+    sample_fn = create_sample_fn(diffusion, diffusion_type, config)
     
     with torch.no_grad():
         t = torch.randint(0, config.timesteps, (original_images.shape[0],), device=device).long()
